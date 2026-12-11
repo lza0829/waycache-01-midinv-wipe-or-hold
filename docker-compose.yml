@@ -1,0 +1,26 @@
+name: waycache
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    ports:
+      - "13500:13500"
+    volumes:
+      - ./data/runs:/app/data/runs
+      - ./rtl:/app/rtl
+      - ./tb:/app/tb
+      - ./scripts:/app/scripts
+      - ./harness:/app/harness
+      - ./data/scenarios:/app/data/scenarios
+      - ./configs:/app/configs
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "8500:80"
+    depends_on:
+      - api

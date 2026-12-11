@@ -1,0 +1,7 @@
+data/runs/*.vvp
+data/runs/*.log
+data/runs/*.vcd
+__pycache__/
+*.pyc
+frontend/node_modules/
+frontend/dist/
