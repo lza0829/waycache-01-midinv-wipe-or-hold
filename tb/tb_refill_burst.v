@@ -76,7 +76,12 @@ module tb_refill_burst;
         .dbg_state        (),
         .dbg_victim_way   (),
         .dbg_hit_way      (),
-        .dbg_byte_parity  ()
+        .dbg_byte_parity  (),
+        .midinv_valid     (1'b0),
+        .midinv_addr      (14'd0),
+        .midinv_policy    (1'b0),
+        .dbg_midinv_applied  (),
+        .dbg_midinv_deferred ()
     );
 
     initial clk = 1'b0;

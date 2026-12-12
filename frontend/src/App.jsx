@@ -16,6 +16,7 @@ const NAV_GROUPS = [
     items: [
       { to: "/refill", label: "慢存回填" },
       { to: "/maint", label: "清行冲刷" },
+      { to: "/midinv", label: "中途清行" },
       { to: "/watchdog", label: "总线守望" },
       { to: "/dual", label: "双核隔墙" },
     ],
@@ -473,9 +474,20 @@ export default function App() {
             }
           />
           <Route path="/maint" element={<ViewPage endpoint="/api/maint" title="清行冲刷" runLabel="运行维护冲刷验证" />} />
+          <Route
+            path="/midinv"
+            element={
+              <ViewPage
+                endpoint="/api/midinv"
+                title="中途清行"
+                runLabel="运行四路夹具验证"
+                secondaryTitle="双口径账目交换核对"
+              />
+            }
+          />
           <Route path="/watchdog" element={<ViewPage endpoint="/api/watchdog" title="总线守望" runLabel="运行异常守望验证" />} />
           <Route path="/dual" element={<ViewPage endpoint="/api/dual" title="双核隔墙" runLabel="运行双通道隔离验证" />} />
-          <Route path="/batch" element={<ViewPage endpoint="/api/batch" title="成批轨检" runLabel="重跑全部六套激励" />} />
+          <Route path="/batch" element={<ViewPage endpoint="/api/batch" title="成批轨检" runLabel="重跑全部七套激励" />} />
           <Route path="/waves" element={<ViewPage endpoint="/api/waves" title="时序采样" runLabel="重新采样仿真波形" />} />
           <Route path="/synth" element={<ViewPage endpoint="/api/synth" title="综合净查" runLabel="执行逻辑综合净查" />} />
           <Route path="/verdict" element={<ViewPage endpoint="/api/verdict" title="联检终评" runLabel="一键全量联检" />} />

@@ -28,6 +28,11 @@ module tb_dual_isolation;
     integer i;
     integer errors;
 
+    // 双核隔墙中途清行钩：甲乙各自独立
+    reg        a_midinv_valid, b_midinv_valid;
+    reg [13:0] a_midinv_addr, b_midinv_addr;
+    reg        a_midinv_policy, b_midinv_policy;
+
     dual_bank_guard dut (
         .clk             (clk),
         .rst_n           (rst_n),
@@ -51,6 +56,11 @@ module tb_dual_isolation;
         .a_mem_rsp_err   (1'b0),
         .a_cnt_miss      (a_cnt_miss),
         .a_cnt_wb        (a_cnt_wb),
+        .a_midinv_valid  (a_midinv_valid),
+        .a_midinv_addr   (a_midinv_addr),
+        .a_midinv_policy (a_midinv_policy),
+        .a_midinv_applied  (),
+        .a_midinv_deferred (),
         .b_req_valid     (b_req_valid),
         .b_req_ready     (b_req_ready),
         .b_req_op        (b_req_op),
@@ -70,7 +80,12 @@ module tb_dual_isolation;
         .b_mem_rsp_rdata (b_mem_rsp_rdata),
         .b_mem_rsp_err   (1'b0),
         .b_cnt_miss      (b_cnt_miss),
-        .b_cnt_wb        (b_cnt_wb)
+        .b_cnt_wb        (b_cnt_wb),
+        .b_midinv_valid  (b_midinv_valid),
+        .b_midinv_addr   (b_midinv_addr),
+        .b_midinv_policy (b_midinv_policy),
+        .b_midinv_applied  (),
+        .b_midinv_deferred ()
     );
 
     initial clk = 1'b0;
@@ -121,6 +136,22 @@ module tb_dual_isolation;
         end
     endtask
 
+    // 通道甲在查表拍为在途读注入中途清行脉冲（净空口径）
+    task automatic run_a_mid(input [1:0] op, input [13:0] addr, input inj, input [13:0] maddr);
+        begin
+            @(negedge clk); while (!a_req_ready) @(negedge clk);
+            a_req_valid = 1'b1; a_req_op = op; a_req_addr = addr; a_req_wdata = 32'd0; a_req_wstrb = 4'b1111;
+            @(negedge clk); a_req_valid = 1'b0;
+            if (inj) begin
+                while (dut.u_bank_alpha.dbg_state !== 4'd1) @(negedge clk);
+                a_midinv_valid = 1'b1; a_midinv_addr = maddr; a_midinv_policy = 1'b0;
+                @(negedge clk); a_midinv_valid = 1'b0;
+            end
+            while (!a_rsp_valid) @(posedge clk);
+            $display("BANK_A_MID op=%0d addr=0x%04x hit=%0d rdata=0x%08x", op, addr, a_rsp_hit, a_rsp_rdata);
+        end
+    endtask
+
     initial begin
         errors = 0;
         a_req_valid = 1'b0; b_req_valid = 1'b0;
@@ -128,6 +159,9 @@ module tb_dual_isolation;
         a_req_addr = 14'd0; b_req_addr = 14'd0;
         a_req_wdata = 32'd0; b_req_wdata = 32'd0;
         a_req_wstrb = 4'b1111; b_req_wstrb = 4'b1111;
+        a_midinv_valid = 1'b0; b_midinv_valid = 1'b0;
+        a_midinv_addr = 14'd0; b_midinv_addr = 14'd0;
+        a_midinv_policy = 1'b0; b_midinv_policy = 1'b0;
         for (i = 0; i < 1024; i = i + 1) begin
             mem_a[i] = 32'hAA00_0000 | i;
             mem_b[i] = 32'hBB00_0000 | i;
@@ -151,6 +185,34 @@ module tb_dual_isolation;
 
         run_a(`WC_OP_READ,  14'h0010, 32'd0);
         if (a_rsp_rdata !== 32'hA1A1_0010 || a_cnt_wb < 16'd1) errors = errors + 1;
+
+        // ==== 邻核通道独立命中记录不得受本路中途清行波及 ====
+        // 甲乙各自在组 8 装入同址不同值的私有行，先各自命中一次建立记录
+        run_a(`WC_OP_WRITE, 14'h0020, 32'hAAAA_0020);
+        run_b(`WC_OP_WRITE, 14'h0020, 32'hBBBB_0020);
+        run_a(`WC_OP_READ,  14'h0020, 32'd0);
+        if (!a_rsp_hit || a_rsp_rdata !== 32'hAAAA_0020) errors = errors + 1;
+        run_b(`WC_OP_READ,  14'h0020, 32'd0);
+        if (!b_rsp_hit || b_rsp_rdata !== 32'hBBBB_0020) errors = errors + 1;
+
+        // 通道甲在其读事务在途时注入净空口径清行脉冲，专门抹除甲自己的行
+        run_a_mid(`WC_OP_READ, 14'h0020, 1'b1, 14'h0020);
+        // 甲行已被净空：再次读甲必缺失，读出为甲主存字
+        run_a(`WC_OP_READ,  14'h0020, 32'd0);
+        if (a_rsp_hit || a_rsp_rdata !== mem_a[10'h020]) begin
+            $display("FAIL_DUAL_A a_hit=%0d a_rdata=0x%08x", a_rsp_hit, a_rsp_rdata);
+            errors = errors + 1;
+        end
+        // 邻核乙的私有命中记录必须原封不动：仍直接命中且数据不变
+        run_b(`WC_OP_READ,  14'h0020, 32'd0);
+        if (!b_rsp_hit || b_rsp_rdata !== 32'hBBBB_0020) begin
+            $display("FAIL_DUAL_B_ISOLATION b_hit=%0d b_rdata=0x%08x", b_rsp_hit, b_rsp_rdata);
+            errors = errors + 1;
+        end
+        if (!dut.u_bank_beta.u_tag_array.valid_w0[4] && !dut.u_bank_beta.u_tag_array.valid_w1[4]) begin
+            $display("FAIL_DUAL_B_VALID beta set4 lost valid bits");
+            errors = errors + 1;
+        end
 
         $display("SUMMARY a_miss=%0d a_wb=%0d b_miss=%0d b_wb=%0d errors=%0d",
                  a_cnt_miss, a_cnt_wb, b_cnt_miss, b_cnt_wb, errors);

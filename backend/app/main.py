@@ -118,6 +118,16 @@ def api_dual_run():
     return _sanitize(views.dual_view(force_run=True))
 
 
+@app.get("/api/midinv")
+def api_midinv_get():
+    return _sanitize(views.midinv_view(force_run=False))
+
+
+@app.post("/api/midinv")
+def api_midinv_run():
+    return _sanitize(views.midinv_view(force_run=True))
+
+
 @app.get("/api/batch")
 def api_batch_get():
     return _sanitize(views.batch_view(force_run=False))

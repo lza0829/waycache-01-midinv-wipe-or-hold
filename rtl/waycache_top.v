@@ -46,7 +46,14 @@ module waycache_top (
     output wire [3:0]            dbg_state,
     output wire                  dbg_victim_way,
     output wire                  dbg_hit_way,
-    output wire [3:0]            dbg_byte_parity
+    output wire [3:0]            dbg_byte_parity,
+
+    // 中途清行（线控按地址脉冲）：可在在途命中/回填/写回期间插入
+    input  wire                  midinv_valid,
+    input  wire [`WC_ADDR_W-1:0] midinv_addr,
+    input  wire                  midinv_policy,   // 1=留行续办  0=净空失效
+    output wire                  dbg_midinv_applied,
+    output wire                  dbg_midinv_deferred
 );
     reg [3:0]            state;
     reg [1:0]            lat_op;
@@ -58,6 +65,41 @@ module waycache_top (
     reg [`WC_IDX_W-1:0]  wb_src_set;
     reg                  wb_src_way;
     reg [`WC_OFF_W-1:0]  wb_load_cnt;
+
+    // 中途清行（线控按地址脉冲）跟踪寄存器
+    // mid_pending 锁存一笔在途事务期间到达、且命中同一行的清行脉冲
+    reg                  mid_pending;
+    reg                  mid_policy_q;    // 锁存口径：1=留行续办  0=净空失效
+    reg [`WC_TAG_W-1:0]  mid_tag_q;
+    reg [`WC_IDX_W-1:0]  mid_set_q;
+    // mid_no_alloc：本笔缺失由净空口径的命中转来，回填只供本次数据但不落有效位
+    reg                  mid_no_alloc;
+    // 裁定脉冲（供观测页与调试）
+    reg                  mid_applied_pulse;
+
+    wire [`WC_TAG_W-1:0] mid_tgt_tag = midinv_addr[`WC_ADDR_W-1:`WC_OFF_W+`WC_IDX_W];
+    wire [`WC_IDX_W-1:0] mid_tgt_set = midinv_addr[`WC_OFF_W+`WC_IDX_W-1:`WC_OFF_W];
+    // 当拍脉冲命中在途事务行：受理拍比对 req_addr，其余拍比对已锁存 lat_addr
+    wire mid_match_accept = (state == `WC_ST_IDLE) && req_valid
+                          && (req_op == `WC_OP_READ || req_op == `WC_OP_WRITE)
+                          && (mid_tgt_tag == req_addr[`WC_ADDR_W-1:`WC_OFF_W+`WC_IDX_W])
+                          && (mid_tgt_set == req_addr[`WC_OFF_W+`WC_IDX_W-1:`WC_OFF_W]);
+    wire mid_match_lat    = (state != `WC_ST_IDLE)
+                          && (lat_op == `WC_OP_READ || lat_op == `WC_OP_WRITE)
+                          && (mid_tgt_tag == lat_addr[`WC_ADDR_W-1:`WC_OFF_W+`WC_IDX_W])
+                          && (mid_tgt_set == lat_addr[`WC_OFF_W+`WC_IDX_W-1:`WC_OFF_W]);
+    wire mid_pulse_now    = midinv_valid && (mid_match_accept || mid_match_lat);
+    // 已锁存脉冲在本笔事务内持续有效（与已锁存请求行比对）
+    wire mid_latched_live = mid_pending && (mid_tag_q == dec_tag) && (mid_set_q == dec_set);
+    wire mid_evt_lookup   = (state == `WC_ST_LOOKUP) && (mid_pulse_now || mid_latched_live);
+    wire mid_pol_now      = mid_latched_live ? mid_policy_q : midinv_policy;
+    // 净空口径：命中被就地抹除并改按缺失重走；留行口径：原样交付（仅针对读操作）
+    wire wipe_hit_now = mid_evt_lookup && hit_any && (lat_op == `WC_OP_READ) && !mid_pol_now;
+    wire hold_hit_now = mid_evt_lookup && hit_any && (lat_op == `WC_OP_READ) &&  mid_pol_now;
+    // 回填落定时若净空口径脉冲针对本行，则不落有效位（在途缺失不得留下命中假象）
+    wire mid_wipe_line = mid_no_alloc
+                       || (mid_pending && !mid_policy_q
+                           && (mid_tag_q == dec_tag) && (mid_set_q == dec_set));
 
     // 地址译码
     wire [`WC_TAG_W-1:0]  dec_tag;
@@ -336,6 +378,8 @@ module waycache_top (
     assign dbg_state      = state;
     assign dbg_victim_way = lat_victim_way;
     assign dbg_hit_way    = hit_way;
+    assign dbg_midinv_applied  = mid_applied_pulse;
+    assign dbg_midinv_deferred = mid_wipe_line;
 
     line_checksum u_line_checksum (
         .clk          (clk),
@@ -402,6 +446,7 @@ module waycache_top (
         inc_wb           = 1'b0;
         inc_maint        = 1'b0;
         inc_conflict     = 1'b0;
+        mid_applied_pulse = 1'b0;
 
         case (state)
             `WC_ST_IDLE: begin
@@ -417,12 +462,24 @@ module waycache_top (
                 if (dual_conflict) begin
                     inc_conflict = 1'b1;
                 end
-                if (hit_any) begin
+                if (hit_any && wipe_hit_now) begin
+                    // 净空口径：当场抹除命中行有效位，按缺失流程重走回填
+                    mid_applied_pulse = 1'b1;
+                    inc_miss          = 1'b1;
+                    tag_inv_en        = 1'b1;
+                    tag_inv_set       = dec_set;
+                    tag_inv_way       = hit_way;
+                    rf_start          = 1'b1;
+                end else if (hit_any) begin
                     lru_touch_en  = 1'b1;
                     lru_touch_set = dec_set;
                     lru_touch_way = hit_way;
                     if (lat_op == `WC_OP_READ) begin
                         inc_rd_hit = 1'b1;
+                        // 留行口径：命中数据与路号原样交付，有效位保留，命中账目不抹除
+                        if (hold_hit_now) begin
+                            mid_applied_pulse = 1'b1;
+                        end
                     end else begin
                         inc_wr_hit    = 1'b1;
                         data_wr_en    = 1'b1;
@@ -517,7 +574,9 @@ module waycache_top (
                 tag_wr_set    = dec_set;
                 tag_wr_way    = lat_victim_way;
                 tag_wr_tag    = dec_tag;
-                tag_wr_valid  = 1'b1;
+                // 净空口径：由命中转来的缺失不落有效位，仅本次读数据仍照常交付；
+                // 其余缺失照常落定有效位。
+                tag_wr_valid  = !mid_wipe_line;
                 tag_wr_dirty  = (lat_op == `WC_OP_WRITE);
                 lru_touch_en  = 1'b1;
                 lru_touch_set = dec_set;
@@ -583,6 +642,11 @@ module waycache_top (
             wb_src_set     <= {`WC_IDX_W{1'b0}};
             wb_src_way     <= 1'b0;
             wb_load_cnt    <= 2'd0;
+            mid_pending    <= 1'b0;
+            mid_policy_q   <= 1'b0;
+            mid_tag_q      <= {`WC_TAG_W{1'b0}};
+            mid_set_q      <= {`WC_IDX_W{1'b0}};
+            mid_no_alloc   <= 1'b0;
             rsp_valid      <= 1'b0;
             rsp_rdata      <= {`WC_DATA_W{1'b0}};
             rsp_hit        <= 1'b0;
@@ -591,13 +655,31 @@ module waycache_top (
             rsp_valid <= 1'b0;
             rsp_err   <= 1'b0;
 
+            // 在途事务期间到达的中途清行脉冲：锁存口径与目标行，供本笔事务裁定
+            if ((state != `WC_ST_IDLE) && midinv_valid && mid_match_lat) begin
+                mid_pending  <= 1'b1;
+                mid_policy_q <= midinv_policy;
+                mid_tag_q    <= mid_tgt_tag;
+                mid_set_q    <= mid_tgt_set;
+            end
+
             case (state)
                 `WC_ST_IDLE: begin
+                    mid_pending  <= 1'b0;
+                    mid_no_alloc <= 1'b0;
                     if (req_valid) begin
                         lat_op    <= req_op;
                         lat_addr  <= req_addr;
                         lat_wdata <= req_wdata;
                         lat_wstrb <= req_wstrb;
+                        // 受理同拍到达的中途清行脉冲：锁存后于查表拍裁定
+                        if ((req_op == `WC_OP_READ || req_op == `WC_OP_WRITE)
+                            && midinv_valid && mid_match_accept) begin
+                            mid_pending  <= 1'b1;
+                            mid_policy_q <= midinv_policy;
+                            mid_tag_q    <= mid_tgt_tag;
+                            mid_set_q    <= mid_tgt_set;
+                        end
                         if (req_op == `WC_OP_INV_ADDR) begin
                             state <= `WC_ST_MAINT_INV;
                         end else if (req_op == `WC_OP_FLUSH_ALL) begin
@@ -609,7 +691,13 @@ module waycache_top (
                 end
 
                 `WC_ST_LOOKUP: begin
-                    if (hit_any) begin
+                    if (hit_any && wipe_hit_now) begin
+                        // 净空口径：当场抹除命中行有效位与脏位（不落盘），按缺失流程回填重走；
+                        // 回填不重新分配该行，杜绝“该行仍在命中”的假象。
+                        lat_victim_way <= hit_way;
+                        mid_no_alloc   <= 1'b1;
+                        state          <= `WC_ST_REFILL_REQ;
+                    end else if (hit_any) begin
                         rsp_valid <= 1'b1;
                         rsp_hit   <= 1'b1;
                         rsp_rdata <= (lat_op == `WC_OP_READ) ? hit_rdata : {`WC_DATA_W{1'b0}};

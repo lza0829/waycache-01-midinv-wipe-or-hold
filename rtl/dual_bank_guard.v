@@ -17,6 +17,13 @@ module dual_bank_guard (
     output wire                  a_rsp_hit,
     output wire                  a_rsp_err,
 
+    // 通道甲中途清行旁路钩（直连通道甲顶层，独立于通道乙）
+    input  wire                  a_midinv_valid,
+    input  wire [`WC_ADDR_W-1:0] a_midinv_addr,
+    input  wire                  a_midinv_policy,
+    output wire                  a_midinv_applied,
+    output wire                  a_midinv_deferred,
+
     output wire                  a_mem_req_valid,
     output wire                  a_mem_req_write,
     output wire [`WC_ADDR_W-1:0] a_mem_req_addr,
@@ -39,6 +46,13 @@ module dual_bank_guard (
     output wire [`WC_DATA_W-1:0] b_rsp_rdata,
     output wire                  b_rsp_hit,
     output wire                  b_rsp_err,
+
+    // 通道乙中途清行旁路钩（直连通道乙顶层，独立于通道甲）
+    input  wire                  b_midinv_valid,
+    input  wire [`WC_ADDR_W-1:0] b_midinv_addr,
+    input  wire                  b_midinv_policy,
+    output wire                  b_midinv_applied,
+    output wire                  b_midinv_deferred,
 
     output wire                  b_mem_req_valid,
     output wire                  b_mem_req_write,
@@ -87,7 +101,12 @@ module dual_bank_guard (
         .dbg_state        (),
         .dbg_victim_way   (),
         .dbg_hit_way      (),
-        .dbg_byte_parity  ()
+        .dbg_byte_parity  (),
+        .midinv_valid     (a_midinv_valid),
+        .midinv_addr      (a_midinv_addr),
+        .midinv_policy    (a_midinv_policy),
+        .dbg_midinv_applied  (a_midinv_applied),
+        .dbg_midinv_deferred (a_midinv_deferred)
     );
 
     waycache_top u_bank_beta (
@@ -126,6 +145,11 @@ module dual_bank_guard (
         .dbg_state        (),
         .dbg_victim_way   (),
         .dbg_hit_way      (),
-        .dbg_byte_parity  ()
+        .dbg_byte_parity  (),
+        .midinv_valid     (b_midinv_valid),
+        .midinv_addr      (b_midinv_addr),
+        .midinv_policy    (b_midinv_policy),
+        .dbg_midinv_applied  (b_midinv_applied),
+        .dbg_midinv_deferred (b_midinv_deferred)
     );
 endmodule

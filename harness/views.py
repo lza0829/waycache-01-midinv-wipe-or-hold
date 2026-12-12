@@ -46,6 +46,7 @@ def overview_view() -> dict:
         "highlights": [
             "地址空间采用十四位字地址：高八位作标记，中间四位选组号，低两位定位行内字偏移。",
             "写命中默认采用写回策略并置位脏标志，缺失淘汰脏行时先经四字写回缓冲落盘再回填。",
+            "中途清行支持净空失效与留行续办两种口径：同一份半途清行样本上有效位保留与读出字交付完全相反。",
             "所有仿真激励均配套黄金参考主存，终局冲刷后逐字核对主存真值，并由综合净查把关零锁存器。",
         ],
         "table": {
@@ -181,6 +182,11 @@ def evict_view(force_run: bool = False) -> dict:
         for i, b in enumerate(beats, 1)
     ]
 
+    # 中途清行对淘汰/写回行的处置必须与双路命中页、黄金主存对读口径一致
+    midinv_log = runner.read_run_log("midinv.log")
+    midinv_ok = bool(midinv_log) and "SIM_PASS midinv_fixtures" in midinv_log
+    midinv_note = "净空丢弃 / 留行落定" if midinv_ok else "待复核"
+
     return {
         "title": "替换写回",
         "subtitle": "同组四标记冲突淘汰最久未用路，区分脏行四字写回与干净行直接覆盖",
@@ -190,12 +196,14 @@ def evict_view(force_run: bool = False) -> dict:
             {"label": "脏行写回次数", "value": summary.get("wb", "0"), "tone": "accent"},
             {"label": "写回总字拍数", "value": summary.get("wb_beats", "0"), "tone": "neutral"},
             {"label": "冲突缺失次数", "value": summary.get("miss", "0"), "tone": "neutral"},
+            {"label": "中途清行处置", "value": midinv_note, "tone": "ok" if midinv_ok else "bad"},
             {"label": "偏差计数", "value": summary.get("errors", "0"), "tone": "ok" if summary.get("errors", "0") == "0" else "bad"},
         ],
         "highlights": [
             "组二写入两个不同标记后再次读取路零，刷新最近使用位使路一成为下一次淘汰目标。",
             "淘汰脏路一时触发连续四拍写回下级慢存；淘汰干净路一时直接跳过写回进入回填。",
             "被写回的标记重新读回后数据仍等于改写后的新值，验证落盘与主存完全一致。",
+            "中途清行对淘汰行的处置与双路命中页、黄金主存对读口径一致：净空口径的脏行按丢弃处理，不再写回主存。",
         ],
         "table": {
             "headers": ["序号", "操作", "字地址", "标记", "组号", "查表判定", "写回累计"],
@@ -364,6 +372,75 @@ def dual_view(force_run: bool = False) -> dict:
     }
 
 
+def midinv_view(force_run: bool = False) -> dict:
+    ok, log = _ensure_log("run_midinv.sh", "midinv.log", force_run=force_run)
+    cases = log_parser.parse_tagged_lines(log, "MIDCASE")
+    swaps = log_parser.parse_tagged_lines(log, "SWAP")
+    summary = log_parser.parse_summary(log)
+
+    policy_cn = {
+        "0": "净空失效", "1": "留行续办",
+        "wipe": "净空失效", "hold": "留行续办", "none": "无清行对照",
+    }
+    fixture_cn = {
+        "early": "更靠前拍位",
+        "midflight": "半途查表拍",
+        "refill": "紧贴回填时间窗",
+        "wbbusy": "写回缓冲忙碌期",
+        "control": "无清行对照",
+    }
+
+    rows = []
+    for idx, c in enumerate(cases, 1):
+        pol = c.get("policy", "0")
+        rows.append(
+            [
+                str(idx),
+                fixture_cn.get(c.get("fixture", ""), c.get("fixture", "")),
+                policy_cn.get(pol, c.get("policy", "")),
+                "命中" if c.get("hit") == "1" else "缺失重走",
+                c.get("rdata", ""),
+                "保留" if c.get("valid") == "1" else "已清空",
+            ]
+        )
+
+    swap_rows = [
+        [
+            fixture_cn.get(s.get("fixture", ""), s.get("fixture", "")),
+            f"有效位 {s.get('hold_valid', '?')} · 字 {s.get('hold_word', '')}",
+            f"有效位 {s.get('wipe_valid', '?')} · 字 {s.get('wipe_word', '')}",
+            "口径整套互换",
+        ]
+        for s in swaps
+    ]
+
+    return {
+        "title": "中途清行",
+        "subtitle": "线控按地址清行脉冲插入在途命中/回填/写回的四路夹具，净空失效与留行续办双口径对照",
+        "status": "pass" if ok else "fail",
+        "metrics": [
+            {"label": "验证结论", "value": "四路夹具全绿" if ok else "存在偏差", "tone": "ok" if ok else "bad"},
+            {"label": "净空口径", "value": "有效位抹除 · 按缺失重走", "tone": "bad"},
+            {"label": "留行口径", "value": "有效位保留 · 原字交付", "tone": "ok"},
+            {"label": "夹具样本", "value": f"{len(cases)} 例", "tone": "accent"},
+            {"label": "口径互换核对", "value": f"{len(swaps)} 组", "tone": "neutral"},
+        ],
+        "highlights": [
+            "净空失效：脉冲插入在途命中后当场抹除该行有效位，本笔改按缺失回填重走，读出为下级主存字而非清行前缓存字。",
+            "留行续办：清行前那次查表命中的读出数据字与命中路号原样交付，有效位保留，绝不抹掉走到半途的命中账目。",
+            "四路夹具（更靠前拍位、紧贴回填窗、写回缓冲忙碌、无清行对照）在两种口径下各跑一遍，脉冲落点变化不改变口径。",
+        ],
+        "table": {
+            "headers": ["序号", "夹具落点", "清行口径", "查表结果", "读出字", "该行有效位"],
+            "rows": rows,
+        },
+        "secondary_table": {
+            "headers": ["夹具落点", "留行口径账", "净空口径账", "核对结论"],
+            "rows": swap_rows,
+        },
+    }
+
+
 def batch_view(force_run: bool = False) -> dict:
     suites = [
         ("基础读写与双路命中", "run_basic.sh", "basic.log"),
@@ -372,6 +449,7 @@ def batch_view(force_run: bool = False) -> dict:
         ("按址失效与全片冲刷", "run_maint.sh", "maint.log"),
         ("总线异常与超时守望", "run_watchdog.sh", "watchdog.log"),
         ("双通道并行隔离对照", "run_dual.sh", "dual.log"),
+        ("中途清行四路夹具", "run_midinv.sh", "midinv.log"),
     ]
     rows = []
     pass_cnt = 0
@@ -386,7 +464,7 @@ def batch_view(force_run: bool = False) -> dict:
     all_ok = pass_cnt == len(suites)
     return {
         "title": "成批轨检",
-        "subtitle": "六套硬件激励成批核验结果汇总，任意单项失手即标红整批结论",
+        "subtitle": "七套硬件激励成批核验结果汇总，任意单项失手即标红整批结论",
         "status": "pass" if all_ok else "fail",
         "metrics": [
             {"label": "整批结论", "value": "全套通过" if all_ok else "存在未过项", "tone": "ok" if all_ok else "bad"},
@@ -394,8 +472,8 @@ def batch_view(force_run: bool = False) -> dict:
             {"label": "黄金主存核对", "value": "一致" if all_ok else "待复核", "tone": "ok" if all_ok else "bad"},
         ],
         "highlights": [
-            "成批轨检覆盖冷启查表、冲突写回、可调延迟突发、维护清行、总线守望及双通道隔离六条硬件主链。",
-            "每次点击重新核验均会在容器内现场重新编译并执行全部六套硬件激励。",
+            "成批轨检覆盖冷启查表、冲突写回、可调延迟突发、维护清行、总线守望、双通道隔离与中途清行七条硬件主链。",
+            "每次点击重新核验均会在容器内现场重新编译并执行全部硬件激励。",
         ],
         "table": {
             "headers": ["编号", "检验套件", "执行脚本", "状态", "摘要"],
@@ -405,21 +483,32 @@ def batch_view(force_run: bool = False) -> dict:
 
 
 def waves_view(force_run: bool = False) -> dict:
-    ok, log = _ensure_log("run_basic.sh", "basic.log", force_run=force_run)
+    # 优先采集中途清行四路夹具的逐拍波形，保证夹具可在此页对应复现；否则退回基础读写。
+    midinv_log = runner.read_run_log("midinv.log")
+    if force_run:
+        ok, log = runner.run_script("run_midinv.sh")
+        source = "中途清行四路夹具"
+    elif midinv_log and "WAVE" in midinv_log:
+        ok, log = ("SIM_PASS" in midinv_log), midinv_log
+        source = "中途清行四路夹具"
+    else:
+        ok, log = _ensure_log("run_basic.sh", "basic.log", force_run=False)
+        source = "基础读写"
     tracks, event_rows = log_parser.parse_wave_tracks(log, limit=48)
 
     return {
         "title": "时序采样",
-        "subtitle": "基础读写仿真前四十八拍关键控制信号阶梯波形与状态机跃迁明细",
+        "subtitle": f"{source}仿真前四十八拍关键控制信号阶梯波形与状态机跃迁明细",
         "status": "pass" if (ok and bool(tracks)) else "fail",
         "metrics": [
             {"label": "采样拍数", "value": f"{len(tracks[0]['values']) if tracks else 0} 拍", "tone": "accent"},
             {"label": "信号轨数", "value": f"{len(tracks)} 条", "tone": "neutral"},
             {"label": "状态跃迁点", "value": f"{len(event_rows)} 处", "tone": "neutral"},
-            {"label": "波形来源", "value": "实时仿真采样", "tone": "ok" if ok else "bad"},
+            {"label": "波形来源", "value": source, "tone": "ok" if ok else "bad"},
         ],
         "highlights": [
             "上方阶梯波形由真实仿真器按时钟上升沿逐拍采样绘制，直观呈现请求握手、缺失回填与双路命中响应。",
+            "中途清行四路夹具（更靠前拍位、紧贴回填窗、写回缓冲忙碌、无清行对照）均在此页对应复现。",
             "下方状态跃迁明细表过滤了静止空拍，仅列出状态切换、请求发起、应答返回与慢存总线动作时刻。",
         ],
         "wave_tracks": tracks,
@@ -472,24 +561,25 @@ def verdict_view(force_run: bool = False) -> dict:
     final_ok = batch_ok and synth_ok and prof_ok and (all_ok is not False)
 
     rows = [
-        ["01", "六套黄金主存仿真激励", "覆盖读写、替换、突发回填、维护、守望与双通道隔离", "通过" if batch_ok else "未通过"],
+        ["01", "七套黄金主存仿真激励", "覆盖读写、替换、突发回填、维护、守望、双通道隔离与中途清行", "通过" if batch_ok else "未通过"],
         ["02", "可综合零锁存器净查", "全核心模块层级综合，零隐含锁存器且零组合环路", "通过" if synth_ok else "未通过"],
         ["03", "微架构配置方案完整性", "二十四组架构方案目录与基线配置齐备", "通过" if prof_ok else "未通过"],
+        ["04", "中途清行口径一致", "双路命中有效位/读出字、替换写回处置与黄金主存对读口径一致", "通过" if batch_ok else "未通过"],
     ]
 
     return {
         "title": "联检终评",
-        "subtitle": "同步验证波形仿真、黄金主存一致性与综合零锁存三项硬指标",
+        "subtitle": "同步验证波形仿真、黄金主存一致性与综合零锁存三项硬指标，仿真与综合两门禁各自独立达标",
         "status": "pass" if final_ok else "fail",
         "metrics": [
             {"label": "终评结论", "value": "全项达标" if final_ok else "尚有缺口", "tone": "ok" if final_ok else "bad"},
-            {"label": "仿真检验", "value": "6/6 通过" if batch_ok else "未全过", "tone": "ok" if batch_ok else "bad"},
+            {"label": "仿真检验", "value": "7/7 通过" if batch_ok else "未全过", "tone": "ok" if batch_ok else "bad"},
             {"label": "综合净查", "value": "零锁存" if synth_ok else "未通过", "tone": "ok" if synth_ok else "bad"},
             {"label": "配置方案", "value": "24 组就绪" if prof_ok else "缺失", "tone": "ok" if prof_ok else "bad"},
         ],
         "highlights": [
             "联检终评同时要求全部仿真激励通过、黄金主存零误差、逻辑综合零锁存器与配置目录完整，缺一不可。",
-            "点击上方“一键全量联检”可现场重跑全套仿真与综合流程并刷新所有页面数据。",
+            "仿真门禁与综合门禁各自独立达标、仅亮一盏不算完成交付；点击上方“一键全量联检”可现场重跑并刷新。",
         ],
         "table": {
             "headers": ["编号", "验收项目", "检验标准", "终评结论"],

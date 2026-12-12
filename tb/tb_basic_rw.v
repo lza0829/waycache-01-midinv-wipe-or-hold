@@ -33,6 +33,13 @@ module tb_basic_rw;
     wire        err_sticky, err_timeout;
     wire [15:0] err_count;
 
+    // 中途清行线控脉冲（可在在途命中/回填/写回期间插入）
+    reg         midinv_valid;
+    reg  [13:0] midinv_addr;
+    reg         midinv_policy;
+    wire        dbg_midinv_applied;
+    wire        dbg_midinv_deferred;
+
     // 慢存与黄金参考主存（覆盖前 1024 字地址空间）
     reg [31:0] slow_mem   [0:1023];
     reg [31:0] golden_mem [0:1023];
@@ -82,7 +89,12 @@ module tb_basic_rw;
         .dbg_state        (dbg_state),
         .dbg_victim_way   (dbg_victim_way),
         .dbg_hit_way      (dbg_hit_way),
-        .dbg_byte_parity  (dbg_byte_parity)
+        .dbg_byte_parity  (dbg_byte_parity),
+        .midinv_valid     (midinv_valid),
+        .midinv_addr      (midinv_addr),
+        .midinv_policy    (midinv_policy),
+        .dbg_midinv_applied  (dbg_midinv_applied),
+        .dbg_midinv_deferred (dbg_midinv_deferred)
     );
 
     initial clk = 1'b0;
@@ -217,6 +229,9 @@ module tb_basic_rw;
         req_addr  = 14'd0;
         req_wdata = 32'd0;
         req_wstrb = 4'b0000;
+        midinv_valid  = 1'b0;
+        midinv_addr   = 14'd0;
+        midinv_policy = 1'b0;
         for (i = 0; i < 1024; i = i + 1) begin
             slow_mem[i]   = 32'hA500_0000 | i;
             golden_mem[i] = 32'hA500_0000 | i;
